@@ -1,5 +1,5 @@
 const XLSX = require('xlsx');
-const { pdfToLayoutText } = require('./pdfLayout');
+const { pdfToLayoutText, pdfToTextBlocks } = require('./pdfLayout');
 
 // Any spreadsheet-ish workbook (.xlsx, .xls, .csv) -> plain text, sheet by sheet.
 function xlsxToText(buffer) {
@@ -22,10 +22,21 @@ async function pdfToText(buffer) {
   }
 }
 
+// Same, but as separate per-class blocks (only meaningful for the "master
+// period-grid" shape) so a big department sheet can be sent to the model a
+// few classes at a time instead of risking truncation in one giant call.
+async function pdfToTextChunks(buffer) {
+  try {
+    return await pdfToTextBlocks(buffer);
+  } catch {
+    return { mode: 'plain', blocks: [] };
+  }
+}
+
 // Heuristic: does this look like a real table, or basically nothing (scanned PDF)?
 function looksLikeUsableText(text) {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   return clean.length >= 80;
 }
 
-module.exports = { xlsxToText, pdfToText, looksLikeUsableText };
+module.exports = { xlsxToText, pdfToText, pdfToTextChunks, looksLikeUsableText };

@@ -1,8 +1,8 @@
 const TimetableEntry = require('../models/TimetableEntry');
 const Faculty = require('../models/Faculty');
 const Room = require('../models/Room');
-const { extractFromImage, extractFromText } = require('../services/groqTimetable');
-const { xlsxToText, pdfToText, looksLikeUsableText } = require('../services/fileToText');
+const { extractFromImage, extractFromText, extractFromTextBlocks } = require('../services/timetableAI');
+const { xlsxToText, pdfToTextChunks, looksLikeUsableText } = require('../services/fileToText');
 const { DAYS } = require('../utils/date');
 
 const SPREADSHEET_EXT = /\.(xlsx|xls|csv)$/i;
@@ -69,12 +69,14 @@ exports.extract = async (req, res, next) => {
     const name = fileName || '';
 
     let result;
+    let detectedDepartment;
     if (mime.startsWith('image/') || (!mime && !PDF_EXT.test(name) && !SPREADSHEET_EXT.test(name))) {
       result = await extractFromImage({ imageBase64: base64, mimeType: mime || 'image/jpeg' });
     } else if (mime === 'application/pdf' || PDF_EXT.test(name)) {
       const buffer = Buffer.from(base64, 'base64');
-      const text = await pdfToText(buffer);
-      if (!looksLikeUsableText(text)) {
+      const { mode, blocks, detectedDepartment: detected } = await pdfToTextChunks(buffer);
+      detectedDepartment = detected;
+      if (!looksLikeUsableText(blocks.join('\n'))) {
         return fail(
           res,
           400,
@@ -82,7 +84,10 @@ exports.extract = async (req, res, next) => {
           'SCANNED_PDF'
         );
       }
-      result = await extractFromText({ text, sourceLabel: 'PDF' });
+      // A "master" sheet (many classes) is sent a few classes at a time so a
+      // long one never comes back truncated; an ordinary single-class sheet
+      // is just one block and goes through in a single call as before.
+      result = mode === 'period-grid' ? await extractFromTextBlocks(blocks, { sourceLabel: 'PDF' }) : await extractFromText({ text: blocks.join('\n\n'), sourceLabel: 'PDF' });
     } else if (
       SPREADSHEET_EXT.test(name) ||
       /sheet|excel|csv/i.test(mime)
@@ -104,8 +109,10 @@ exports.extract = async (req, res, next) => {
       facultyId: matchFaculty(e.facultyName, facultyList),
       roomId: matchRoom(e.roomLabel, rooms),
     }));
+    result.detectedDepartment = detectedDepartment;
 
-    ok(res, result, `Extracted ${result.entries.length} entries — review before saving`);
+    const baseMsg = `Extracted ${result.entries.length} entries — review before saving`;
+    ok(res, result, result.warning ? `${baseMsg}. ${result.warning}` : baseMsg);
   } catch (err) {
     next(err);
   }
@@ -237,6 +244,19 @@ exports.remove = async (req, res, next) => {
     const row = await TimetableEntry.findByIdAndDelete(req.params.id);
     if (!row) return fail(res, 404, 'Entry not found', 'NOT_FOUND');
     ok(res, row, 'Entry deleted');
+  } catch (err) {
+    next(err);
+  }
+};
+
+// Wipes every saved timetable entry for one department in one go — for
+// starting a department's timetable over from scratch instead of deleting
+// one row at a time.
+exports.removeByDepartment = async (req, res, next) => {
+  try {
+    const { departmentId } = req.params;
+    const { deletedCount } = await TimetableEntry.deleteMany({ departmentId });
+    ok(res, { deletedCount }, `Deleted ${deletedCount} entries`);
   } catch (err) {
     next(err);
   }
