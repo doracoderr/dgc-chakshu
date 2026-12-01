@@ -9,6 +9,7 @@ router.post('/extract', adminAuth, c.extract);
 router.post('/bulk', adminAuth, c.bulkSave);
 router.post('/', adminAuth, c.create);
 router.put('/:id', adminAuth, c.update);
+router.delete('/department/:departmentId', adminAuth, c.removeByDepartment);
 router.delete('/:id', adminAuth, c.remove);
 
 module.exports = router;

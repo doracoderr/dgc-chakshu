@@ -241,6 +241,7 @@ export default function AdminCampus() {
 function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
   const headers = { 'x-admin-key': adminKey };
   const [departmentId, setDepartmentId] = useState('');
+  const [deptNotice, setDeptNotice] = useState(null); // separate from `msg` so it survives later status messages
   const [groups, setGroups] = useState([]); // [{ _g, program, semester, section, rows: [...] }]
   const [source, setSource] = useState('manual');
   const [busy, setBusy] = useState('');
@@ -250,6 +251,19 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
   const fileRef = useRef(null);
 
   const facultyNameFor = (r) => faculty.find((f) => f._id === r.facultyId)?.name || r.facultyName;
+
+  // MDC/VAC/SEC/AEC are UGC-mandated generic courses any department's faculty
+  // can teach, so those rows offer every faculty member. A department-specific
+  // subject (OS, CF, WD...) only offers faculty who actually belong to the
+  // department picked in step 1 — falling back to everyone if that department
+  // has no faculty on file yet, so the dropdown is never left empty.
+  const GENERIC_SUBJECT_RE = /\b(MDC|VAC|SEC|AEC)\b/i;
+  const facultyOptionsFor = (row) => {
+    const isGeneric = GENERIC_SUBJECT_RE.test(row.subjectCode) || GENERIC_SUBJECT_RE.test(row.subject);
+    if (isGeneric || !departmentId) return { options: faculty, scoped: false };
+    const deptFaculty = faculty.filter((f) => idOf(f.departmentId) === departmentId);
+    return deptFaculty.length ? { options: deptFaculty, scoped: true } : { options: faculty, scoped: false };
+  };
 
   // Every class in the draft, in the order they'll be saved and previewed —
   // one block per program/semester/section, each block's own days in order.
@@ -270,11 +284,12 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
     e.target.value = '';
     if (!file) return;
     setMsg(null);
+    setDeptNotice(null);
     try {
       setBusy('Preparing file...');
       const payload = await fileToPayload(file);
-      setBusy('Reading timetable with AI — this can take 10–30 seconds...');
-      const res = await api.post('/timetable/extract', payload, { headers, timeout: 90000 });
+      setBusy('Reading timetable with AI — a big multi-class sheet is read a few classes at a time and can take a couple of minutes...');
+      const res = await api.post('/timetable/extract', payload, { headers, timeout: 240000 });
       const d = res.data.data;
       const extracted = groupRows(d.entries.map((e2) => toRow({ ...e2, program: e2.program || d.program })), {
         semester: d.semester,
@@ -282,10 +297,35 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
       });
       setGroups((gs) => mergeGroups(gs, extracted));
       setSource('ai');
+
+      // The sheet itself often names its department in the title (e.g. "...FOR
+      // COMPUTER SCIENCE DEPARTMENT"). Cross-check that against what's picked
+      // in step 1 so a stale/wrong dropdown selection from an earlier upload
+      // doesn't quietly save this sheet's classes under the wrong department.
+      if (d.detectedDepartment) {
+        const norm = (s) => s.toLowerCase().replace(/[^a-z]/g, '');
+        const detected = norm(d.detectedDepartment);
+        const matched = departments.find((dep) => {
+          const n = norm(dep.name);
+          return n.includes(detected) || detected.includes(n);
+        });
+        if (!departmentId && matched) {
+          setDepartmentId(matched._id);
+          setDeptNotice({ text: `Detected "${d.detectedDepartment}" on the sheet — auto-selected ${matched.name} above.`, error: false });
+        } else if (departmentId) {
+          const selectedName = departments.find((dep) => dep._id === departmentId)?.name || '';
+          if (!matched || matched._id !== departmentId) {
+            setDeptNotice({
+              text: `⚠ This sheet's title says "${d.detectedDepartment}" but "${selectedName}" is selected above — double-check before saving, or it'll save under the wrong department.`,
+              error: true,
+            });
+          }
+        }
+      }
+
       const classCount = new Set(extracted.map((g) => classLabel(g))).size;
-      say(
-        `${d.entries.length} entries found across ${classCount} class${classCount === 1 ? '' : 'es'}. Check every row before saving — AI can misread handwriting or merged cells, and a sheet with no day columns won't have a Day filled in — set it per row.`
-      );
+      const base = `${d.entries.length} entries found across ${classCount} class${classCount === 1 ? '' : 'es'}. Check every row before saving — AI can misread handwriting or merged cells, and a sheet with no day columns won't have a Day filled in — set it per row.`;
+      say(d.warning ? `${base} ⚠ ${d.warning}` : base, !!d.warning);
     } catch (err) {
       handleErr(err);
     } finally {
@@ -310,10 +350,32 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
     }
   };
 
+  const deleteAllForDepartment = async () => {
+    if (!departmentId) return say('Pick a department first.', true);
+    const deptName = departments.find((d) => d._id === departmentId)?.name || 'this department';
+    if (!window.confirm(`Delete the ENTIRE saved timetable for "${deptName}"? This removes every class, for everyone, and can't be undone.`)) return;
+    const typed = window.prompt(`Type the department name to confirm: ${deptName}`);
+    if (typed !== deptName) return say('Name did not match — nothing was deleted.', true);
+    setMsg(null);
+    try {
+      setBusy('Deleting...');
+      const res = await api.delete(`/timetable/department/${departmentId}`, { headers });
+      say(`Deleted ${res.data.data.deletedCount} saved entries for "${deptName}".`);
+      setGroups([]);
+    } catch (err) {
+      handleErr(err);
+    } finally {
+      setBusy('');
+    }
+  };
+
   const save = async () => {
     if (!departmentId) return say('Pick a department first — every class is saved under one department.', true);
     const bad = groups.find((g) => !g.program.trim());
     if (bad) return say('Every class needs a name (Program field) before saving.', true);
+    const deptName = departments.find((d) => d._id === departmentId)?.name || 'this department';
+    const totalEntries = groups.reduce((n, g) => n + g.rows.length, 0);
+    if (!window.confirm(`Save ${totalEntries} entries across ${groups.length} classes under "${deptName}"?`)) return;
     setMsg(null);
     try {
       setBusy('Saving...');
@@ -326,7 +388,11 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
         }))
       );
       const res = await api.post('/timetable/bulk', { departmentId, source, entries }, { headers });
-      say(`Saved ${res.data.data.count} entries across ${groups.length} classes. It is now live for everyone.`);
+      say(`Saved ${res.data.data.count} entries across ${groups.length} classes under "${deptName}". It is now live for everyone.`);
+      // Reset the department pick so the next upload can't silently reuse this
+      // one by accident — the save button stays disabled until it's re-chosen.
+      setDepartmentId('');
+      setDeptNotice(null);
     } catch (err) {
       handleErr(err);
     } finally {
@@ -350,7 +416,13 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
         <div className="cx-form-grid">
           <label>
             Department
-            <select value={departmentId} onChange={(e) => setDepartmentId(e.target.value)}>
+            <select
+              value={departmentId}
+              onChange={(e) => {
+                setDepartmentId(e.target.value);
+                setDeptNotice(null);
+              }}
+            >
               <option value="">Select...</option>
               {departments.map((d) => (
                 <option key={d._id} value={d._id}>{d.name}</option>
@@ -358,6 +430,7 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
             </select>
           </label>
         </div>
+        {deptNotice && <p className={deptNotice.error ? 'cx-status cx-error' : 'cx-status cx-ok'}>{deptNotice.text}</p>}
       </div>
 
       <div className="cx-panel">
@@ -375,6 +448,9 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
           </button>
           <button type="button" className="cx-btn cx-btn-light" disabled={!!busy || !departmentId} onClick={loadExisting}>
             Load saved timetable
+          </button>
+          <button type="button" className="cx-btn cx-btn-danger" disabled={!!busy || !departmentId} onClick={deleteAllForDepartment}>
+            Delete ALL saved timetable
           </button>
           <button type="button" className="cx-btn cx-btn-light" disabled={!!busy} onClick={addNewClass}>
             + Add class
@@ -456,16 +532,24 @@ function TimetableEditor({ adminKey, departments, faculty, onAuthError }) {
                           </select>
                         </td>
                         <td>
-                          <select
-                            value={r.facultyId}
-                            onChange={(e) => {
-                              const f = faculty.find((x) => x._id === e.target.value);
-                              patchRow(g._g, r._k, { facultyId: e.target.value, facultyName: f ? f.name : r.facultyName });
-                            }}
-                          >
-                            <option value="">— not linked —</option>
-                            {faculty.map((f) => <option key={f._id} value={f._id}>{f.name}</option>)}
-                          </select>
+                          {(() => {
+                            const { options, scoped } = facultyOptionsFor(r);
+                            return (
+                              <>
+                                <select
+                                  value={r.facultyId}
+                                  onChange={(e) => {
+                                    const f = faculty.find((x) => x._id === e.target.value);
+                                    patchRow(g._g, r._k, { facultyId: e.target.value, facultyName: f ? f.name : r.facultyName });
+                                  }}
+                                >
+                                  <option value="">— not linked —</option>
+                                  {options.map((f) => <option key={f._id} value={f._id}>{f.name}</option>)}
+                                </select>
+                                {scoped && <small className="cx-ok-text">dept only</small>}
+                              </>
+                            );
+                          })()}
                           {!r.facultyId && r.facultyName && <small className="cx-warn">Sheet: {r.facultyName}</small>}
                         </td>
                         <td>

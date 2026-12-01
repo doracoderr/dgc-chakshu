@@ -90,7 +90,7 @@ function tryPeriodGrid(items) {
     if (r) r.cols[colFor(it.x)].push(it);
   });
 
-  const lines = ['(Master period-grid timetable — columns are PERIOD SLOTS, not days.)', ''];
+  const blocks = [];
   for (const y of rowYs) {
     const row = rows.get(y);
     if (!row.label) continue;
@@ -101,14 +101,14 @@ function tryPeriodGrid(items) {
       .map((colItems, c) => ({ header: headers[c].str, lines: clusterByY(colItems).map((l) => l.text).filter(Boolean) }))
       .filter((cell) => cell.lines.length);
     if (!cells.length) continue;
-    lines.push(`## CLASS: ${row.label}`);
+    const blockLines = [`## CLASS: ${row.label}`];
     cells.forEach((cell) => {
-      lines.push(`Period ${cell.header}:`);
-      cell.lines.forEach((t) => lines.push(`- ${t}`));
+      blockLines.push(`Period ${cell.header}:`);
+      cell.lines.forEach((t) => blockLines.push(`- ${t}`));
     });
-    lines.push('');
+    blocks.push(blockLines.join('\n'));
   }
-  return lines.join('\n');
+  return blocks;
 }
 
 function fallbackLayout(items) {
@@ -119,14 +119,45 @@ function fallbackLayout(items) {
 }
 
 async function pdfToLayoutText(buffer) {
+  const { blocks } = await pdfToTextBlocks(buffer);
+  return blocks.join('\n\n');
+}
+
+// Looks for a title line like "TIME TABLE ... FOR COMPUTER SCIENCE DEPARTMENT
+// (2026-27)" anywhere on the page (these sheets often put it at the very top
+// or very bottom) so the admin's department dropdown can be checked against
+// what the sheet itself claims to be — catching a stale/wrong selection
+// before it saves a whole sheet under the wrong department.
+const DEPARTMENT_TITLE_RE = /FOR\s+(?:THE\s+)?(.+?)\s+DEPARTMENT\b/i;
+function detectDepartmentName(items) {
+  const fullText = clusterByY(items).map((l) => l.text).join(' \n ');
+  const m = fullText.match(DEPARTMENT_TITLE_RE);
+  return m ? m[1].trim().replace(/\s+/g, ' ') : null;
+}
+
+// Same extraction, but keeps each class as its own block so the caller can
+// send them to the LLM a few at a time instead of one huge prompt — large
+// multi-class sheets (20+ classes) can otherwise silently get truncated by
+// the model's own output-length limits, coming back with only the first
+// couple of classes.
+async function pdfToTextBlocks(buffer) {
   const doc = await getPdfDoc(buffer);
-  const pages = [];
+  let mode = 'plain';
+  const blocks = [];
+  let detectedDepartment = null;
   for (let p = 1; p <= doc.numPages; p += 1) {
     const items = await extractPageItems(await doc.getPage(p));
     if (!items.length) continue;
-    pages.push(tryPeriodGrid(items) || fallbackLayout(items));
+    detectedDepartment = detectedDepartment || detectDepartmentName(items);
+    const grid = tryPeriodGrid(items);
+    if (grid) {
+      mode = 'period-grid';
+      blocks.push(...grid);
+    } else {
+      blocks.push(fallbackLayout(items));
+    }
   }
-  return pages.join('\n\n---\n\n');
+  return { mode, blocks, detectedDepartment };
 }
 
-module.exports = { pdfToLayoutText };
+module.exports = { pdfToLayoutText, pdfToTextBlocks };

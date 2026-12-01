@@ -19,11 +19,11 @@ ENTRY|<program or empty>|<day or empty>|<period>|<startTime>|<endTime>|<subject>
 
 Field rules:
 - program: which class/group this slot belongs to (e.g. "MCA I", "BCA II(A)"), ONLY if the image lists more than one class/program on the same sheet (a master/consolidated timetable). If the whole image is a single class's timetable, leave this empty (use META instead).
-- day: Mon, Tue, Wed, Thu, Fri, Sat or Sun — ONLY if the sheet has explicit day columns/labels. If the sheet only shows period numbers/times with NO day information (a master timetable), leave day EMPTY. Never guess a day.
+- day: Mon, Tue, Wed, Thu, Fri, Sat or Sun. If the sheet has explicit day columns/labels, use those. If instead the sheet is organised by PERIOD only (a master timetable with no day columns) and each subject ends with a small "(n)" or "(n-m)" in parentheses, that number IS the weekday: 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday. A single number is one day; a range like "(4-6)" means output one ENTRY line per weekday in that range (Thu, Fri, Sat), repeating the same subject/period/room on each. Strip the "(n)"/"(n-m)" out of the subject text once read — it is never part of the room or subject. Only leave day empty if you truly cannot find any day information at all.
 - period: the period label as printed, or empty if none.
 - startTime/endTime: 24-hour HH:MM if the sheet shows clock times, else empty. A cell spanning several periods (labs are usually 2-3) is ONE entry with the full start-end range.
 - type: lecture, lab, tutorial or other.
-- If one period slot lists more than one class happening in parallel (e.g. different student groups/batches), output one ENTRY line per item — never merge them into one invented subject.
+- If one period slot lists more than one class happening in parallel (e.g. different student groups/batches, or several slash-separated subjects sharing one combined day-range you can't confidently split), output one ENTRY line per item — never merge them into one invented subject, and never guess a split you're not sure of.
 - Leave a field empty (nothing between the pipes) if unreadable or missing — never invent subject, faculty or room text, and never invent a subject that isn't literally on the sheet. Keep faculty/room exactly as written.
 - Skip breaks, lunch, empty cells and free periods.
 - Keep every line short — no extra commentary anywhere in the output.`;
@@ -56,16 +56,16 @@ Two input shapes you may see:
 
 1) A single-class weekly grid (rows or columns are days: Mon..Sat). Every entry belongs to the one class described in the file. Leave entry-level "program" null and set the top-level program/semester/section instead if stated anywhere in the file.
 
-2) A "## CLASS: <name>" master timetable (one page listing MANY classes). Under each "## CLASS: <name>" heading you'll see "Period <label>:" sections, each followed by "- <raw text>" lines. This format has NO day information at all — it is organised by PERIOD SLOT only, valid across the whole week. Rules for this shape:
+2) A "## CLASS: <name>" master timetable (one page listing MANY classes). Under each "## CLASS: <name>" heading you'll see "Period <label>:" sections, each followed by "- <raw text>" lines. This format has NO day-name columns — instead each class/subject on a line ends with a small "(n)" or "(n-m)" number in parentheses, which is the WEEKDAY it meets: 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday. Rules for this shape:
    - Every entry produced under a "## CLASS: X" heading must have "program": "X" (copy the class heading text exactly).
-   - Set "day": null for every entry here — do not guess a day.
    - Set "period" from the "Period <label>:" heading (keep the label as printed, e.g. "I(9.00-10.00)"); derive startTime/endTime from the clock range in that label.
-   - Each "- <raw text>" line under a period is its own separate entry (these are often different student batches/groups sharing the same period slot — never merge two "- " lines into one entry, and never split one "- " line into two entries).
+   - Read the trailing "(n)" or "(n-m)" on each subject/code as its weekday(s), per the numbering above. A single number ("(6)") -> ONE entry on that weekday. A range ("(4-6)") -> expand into ONE ENTRY PER WEEKDAY in that inclusive range (e.g. "(4-6)" = Thu, Fri, Sat — three separate JSON entries), each with the identical subject/period/room/faculty text repeated, only "day" differs.
+   - If a "- " line clearly contains two or more separate parenthetical markers for different parts of the text (e.g. "AI(6)/WD/CF/OS LAB(4-6)" reads as "AI(6)" plus a separate "WD/CF/OS LAB(4-6)"), split it into that many separate entries first, THEN expand each one's own day range as above. Do not try to guess which of several slash-separated subjects happens on which specific day of a shared range — repeat the whole combined subject text identically across every day in its range instead of inventing a split you're not sure of.
    - A "- " line that is just a short trailing fragment with no new subject-like content (e.g. "Floor", continuing the previous line's location) is a wrapped continuation of the "- " line immediately above it — merge it into that entry's room/text instead of creating a new empty entry.
-   - Read each raw line's own text ONLY. Do not borrow words from a different line or a different class's line. If a line's subject is genuinely just a room/location/group code with no readable subject name (e.g. only "AEC(5-6)" or "MDC(4-6)"), keep that whole text as-is in "subject" — do not invent a fuller subject name for it.
+   - Read each raw line's own text ONLY. Do not borrow words from a different line or a different class's line. If a line's subject is genuinely just a room/location/group code with no readable subject name (e.g. only "AEC(5-6)" or "MDC(4-6)"), keep that whole text (minus the day marker) as-is in "subject" — do not invent a fuller subject name for it.
 
 General rules for every entry:
-- A room/location is normally the trailing words after the subject (e.g. "R-44", "IC Conf.", "IC Hall", "APJ III Floor", "IGNOU"). A trailing "(n-m)" right after a subject code (e.g. "OS(4-6)", "AEC(1-2)") is a batch/group or period-span marker, NOT a room and NOT a day — keep it attached to the subject text, don't turn it into a room or a day.
+- A room/location is normally the trailing words after the subject and its day-marker (e.g. "R-44", "IC Conf.", "IC Hall", "APJ III Floor", "IGNOU"). The "(n)"/"(n-m)" day-marker itself is never part of the room and never part of the subject text — strip it out once you've read the day(s) from it.
 - Do not guess or invent subject, faculty or room text beyond what is literally written. If something is unreadable/absent, use null.
 - Skip breaks, lunch, fully empty cells and free periods.
 - Keep faculty and room text exactly as written on the sheet.`;
@@ -172,16 +172,23 @@ async function postGroq(body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// One retry on 429 (rate limit): Groq tells us how long to wait via the
-// error body / headers. Free-tier OTPM buckets refill quickly, so a short
-// wait usually clears it.
+// Retries on 429 (rate limit), waiting as long as Groq's Retry-After header
+// says. A big multi-class upload fires many calls in a row, and a free-tier
+// per-minute token bucket can stay exhausted for a while — one retry wasn't
+// enough and chunks were silently getting dropped, so this now keeps trying
+// (with a growing wait) until the bucket clears or we give up.
+const MAX_RETRIES = 5;
 async function callGroq(body) {
-  let res = await postGroq(body);
-  if (res.status === 429) {
-    const retryAfterHeader = res.headers.get('retry-after');
-    const waitSec = retryAfterHeader ? Number(retryAfterHeader) : 12;
-    await sleep(Math.min(Math.max(waitSec, 3), 30) * 1000);
+  let res;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+    // eslint-disable-next-line no-await-in-loop
     res = await postGroq(body);
+    if (res.status !== 429) break;
+    if (attempt === MAX_RETRIES) break;
+    const retryAfterHeader = res.headers.get('retry-after');
+    const waitSec = retryAfterHeader ? Number(retryAfterHeader) : 8 * (attempt + 1);
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(Math.min(Math.max(waitSec, 3), 45) * 1000);
   }
 
   if (!res.ok) {
@@ -245,7 +252,7 @@ async function extractFromText({ text, sourceLabel = 'file' }) {
   const content = await callGroq({
     model: process.env.GROQ_TEXT_MODEL || 'openai/gpt-oss-120b',
     temperature: 0,
-    max_completion_tokens: 8192,
+    max_completion_tokens: 8192, // per chunk call — small chunks keep this comfortably enough even after day-range expansion
     response_format: { type: 'json_object' },
     messages: [
       { role: 'system', content: TEXT_SYSTEM_PROMPT },
@@ -271,4 +278,70 @@ async function extractFromText({ text, sourceLabel = 'file' }) {
   });
 }
 
-module.exports = { extractFromImage, extractFromText };
+// Large master sheets (many "## CLASS:" blocks) can silently come back
+// truncated — only the first couple of classes — if sent to the model as one
+// giant prompt (open-weight/free-tier models seem to lose track of "do every
+// class" over a long output, and some tiers cap total output tokens anyway).
+// Splitting into small batches keeps every single call short and complete.
+const CLASSES_PER_CHUNK = 3; // day-range expansion can multiply one line into several entries
+
+async function extractFromTextBlocks(blocks, { sourceLabel = 'file' } = {}) {
+  const chunks = [];
+  for (let i = 0; i < blocks.length; i += CLASSES_PER_CHUNK) chunks.push(blocks.slice(i, i + CLASSES_PER_CHUNK));
+
+  // Fully sequential, not parallel: several calls in flight at once were
+  // competing for the same per-minute token bucket and pushing each other
+  // into repeated 429s that then exhausted their retries — one at a time,
+  // with a short pause between, actually finishes faster and more completely.
+  const results = [];
+  for (let i = 0; i < chunks.length; i += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      results.push({ ok: true, ...(await extractFromText({ text: chunks[i].join('\n\n'), sourceLabel })) });
+    } catch (err) {
+      results.push({ ok: false, error: err.message || 'unknown error' });
+    }
+    if (i < chunks.length - 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(1500);
+    }
+  }
+
+  const classNameRe = /^## CLASS: (.+)$/m;
+  const entries = [];
+  let program = '';
+  let semester = null;
+  let section = '';
+  const failedClasses = [];
+  results.forEach((r, i) => {
+    if (r.ok) {
+      entries.push(...r.entries);
+      program = program || r.program;
+      semester = semester ?? r.semester;
+      section = section || r.section;
+    } else {
+      const names = chunks[i].map((b) => (b.match(classNameRe) || [])[1]).filter(Boolean);
+      failedClasses.push(...(names.length ? names : [`batch ${i + 1}`]));
+    }
+  });
+  const failedChunks = failedClasses; // kept for the error-message fallback below
+
+  if (!entries.length && failedChunks.length) {
+    const e = new Error(`Could not read the timetable: ${results.find((r) => !r.ok)?.error || 'unknown error'}`);
+    e.statusCode = 502;
+    e.code = 'GROQ_ERROR';
+    throw e;
+  }
+
+  return {
+    program,
+    semester,
+    section,
+    entries,
+    warning: failedClasses.length
+      ? `Could not read: ${failedClasses.join(', ')}. Upload the same file again to try just filling in the rest (already-reviewed classes below are safe either way).`
+      : undefined,
+  };
+}
+
+module.exports = { extractFromImage, extractFromText, extractFromTextBlocks };
